@@ -15,8 +15,14 @@ class LearnablePooling(nn.Module):
         )
 
     @auto_batching(('* f e',), '* e')
-    def forward(self, x: torch.Tensor):
-        weights = self.to_weights(x)
+    def forward(self, x: torch.Tensor, *, mask: torch.Tensor | None = None) -> torch.Tensor:
+        if mask is None:
+            weights = self.to_weights(x)
+        else:
+            scores = self.to_weights[0](x)
+            mask = mask.reshape(scores.shape)
+            scores = scores.masked_fill(~mask, torch.finfo(scores.dtype).min)
+            weights = scores.softmax(dim=-1).masked_fill(~mask, 0)
         return torch.einsum('b f e, b f -> b e', x, weights)
 
 

@@ -10,13 +10,14 @@ def masked_mean_from_ratios(tensor: torch.Tensor, mask_ratio: torch.Tensor):
     assert len(mask_ratio.shape) == 1
     assert mask_ratio.shape[0] == tensor.shape[0]
 
-    _, _, samples = tensor.shape
+    _, channels, samples = tensor.shape
     original_lengths = torch.floor(mask_ratio * samples).to(torch.int32)
     num_original_samples = original_lengths.sum()
     mask = (
         torch.arange(samples, device=tensor.device) < original_lengths.unsqueeze(1)
     ).unsqueeze(1)
-    return torch.where(mask, tensor, 0).sum() / num_original_samples
+    denominator = (num_original_samples * channels).clamp_min(1)
+    return torch.where(mask, tensor, 0).sum() / denominator
 
 
 class DiscriminatorLoss(nn.Module):
@@ -108,13 +109,15 @@ class ReconstructionLoss(nn.Module):
             alpha_s = torch.sqrt(torch.tensor(s) / 2).to(original.device)
             l1_loss = torch.abs(orig_audio_spec - generated_audio_spec)
             l1_loss = masked_mean_from_ratios(l1_loss, mask_ratio)
-            l2_log_loss = torch.pow(
+            log_difference = (
                 torch.log(orig_audio_spec + self.epsilon)
-                - torch.log(generated_audio_spec + self.epsilon),
-                exponent=2,
+                - torch.log(generated_audio_spec + self.epsilon)
             )
-            l2_log_loss = l2_log_loss.mean(dim=1, keepdim=True)
-            l2_log_loss = torch.sqrt(l2_log_loss)
+            # A vector norm has a finite zero subgradient for identical spectra.
+            # Dividing by sqrt(mel_bins) preserves the original RMS magnitude.
+            l2_log_loss = torch.linalg.vector_norm(
+                log_difference, ord=2, dim=1, keepdim=True
+            ) / self.mel_bins**0.5
             l2_log_loss = masked_mean_from_ratios(l2_log_loss, mask_ratio)
 
             return l1_loss + alpha_s * l2_log_loss

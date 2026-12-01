@@ -9,7 +9,7 @@ import torchaudio.functional as F
 from streamvc import StreamVC
 
 SAMPLE_RATE = 16_000
-DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
+DEVICE = "cpu"
 DTYPE = torch.float32
 
 

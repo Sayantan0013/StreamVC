@@ -157,7 +157,7 @@ class TrainerBase(abc.ABC):
         config: TrainingConfig = self.config
         self.train_dataset = PreprocessedDataset(config.datasets.train_dataset_path)
         self.train_dataloader = self.train_dataset.get_dataloader(
-            config.batch_size, limit_samples=config.limit_batch_samples
+            config.batch_size, limit_samples=config.limit_batch_samples, shuffle=True
         )
 
         self.steps_per_epoch = max(
@@ -383,6 +383,11 @@ class DecoderTrainer(TrainerBase):
             if key.startswith("encoder.")
         }
         streamvc.content_encoder.load_state_dict(encoder_state_dict)
+        streamvc.content_norm.load_state_dict({
+            key[len("norm.") :]: value
+            for key, value in wrapped_encoder_state_dict.items()
+            if key.startswith("norm.")
+        })
 
         self.generator = streamvc
         self.discriminator = Discriminator(
@@ -395,6 +400,8 @@ class DecoderTrainer(TrainerBase):
         super().prepare_training()
         config = self.config
         for param in self.generator.content_encoder.parameters():
+            param.requires_grad = False
+        for param in self.generator.content_norm.parameters():
             param.requires_grad = False
 
         optimizer_generator = torch.optim.AdamW(
@@ -461,12 +468,13 @@ class DecoderTrainer(TrainerBase):
         mask: torch.Tensor,
     ) -> Annotated[float, "loss"]:
         config = self.config
-        x_pred_t = self.generator(batch, batch)
+        x_pred_t = self.generator(batch, batch, source_mask=mask, target_mask=mask)
         # Remove the first 2 frames from the generated audio
         # because we match a output frame t with input frame t-2.
         x_pred_t = x_pred_t[..., SAMPLES_PER_FRAME * 2 :]
         batch = batch[..., : x_pred_t.shape[-1]]
 
+        mask = mask[..., : x_pred_t.shape[-1]]
         mask_ratio = mask.sum(dim=-1) / mask.shape[-1]
 
         # Train Discriminator #
@@ -494,6 +502,9 @@ class DecoderTrainer(TrainerBase):
 
         self.generator.zero_grad()
 
+        # Both feature sets must use the updated discriminator weights.
+        with torch.no_grad():
+            discriminator_real = self.discriminator(batch)
         discriminator_fake = self.discriminator(x_pred_t)
 
         adversarial_loss = self.generator_loss_fn(discriminator_fake, mask_ratio)
@@ -525,13 +536,14 @@ class DecoderTrainer(TrainerBase):
                 "loss/adversarial": adversarial_loss.item(),
                 "loss/feature_matching": feature_loss.item(),
                 "loss/reconstruction": reconstruction_loss.item(),
+                "loss/generator_total": losses.item(),
                 "lr/generator": self.scheduler_generator.get_last_lr()[0],
                 "lr/discriminator": self.scheduler_discriminator.get_last_lr()[0],
             },
             step=self.global_step.value,
         )
 
-        return reconstruction_loss.item()
+        return losses.item()
 
 
 def main(config: TrainingConfig) -> None:

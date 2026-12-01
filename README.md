@@ -104,6 +104,36 @@ accelerate launch \
     lr-scheduler:cosine-annealing-warm-restarts \
     --lr-scheduler.T-0 3000
 ```
+
+Decoder training preserves the content encoder checkpoint's learned LayerNorm
+before passing content features to the decoder. The encoder and this normalization
+are frozen, and both are included in the saved generator for inference. Reuse your
+content encoder checkpoint, but start a fresh decoder run after this fix: older
+generator checkpoints and saved decoder training states lack the normalization weights.
+
+Training batches are shuffled; development batches keep their original order.
+Decoder training passes the audio padding masks into pitch whitening and speaker
+pooling, crops the loss mask with the reconstruction target, and recomputes real
+features after updating the discriminator so feature matching uses the same weights.
+The model accepts optional `source_mask` and `target_mask` keyword arguments,
+each a boolean tensor matching its waveform shape. Existing two-input inference
+calls and generator checkpoint tensors are unchanged by these masking fixes.
+Use a distinct run name when comparing training before and after the fixes.
+
+To check a new decoder run, use a fresh `--run-name` and add
+`--limit-num-batches 50 --num-epochs 1 --print-interval 1` before the scheduler
+subcommand. The terminal prints the total generator objective. TensorBoard records
+`loss/generator_total`, the individual reconstruction, feature matching and
+adversarial losses, the discriminator loss, and both learning rates. Loss values
+are not directly comparable with older runs because the masked losses now average
+over feature channels as well as valid time positions.
+
+Run the CPU regression checks with the training dependencies installed:
+
+```bash
+python -m unittest discover -s tests -v
+```
+
 ### Inference
 #### Requirements
 To install the requirements for inference run:

@@ -12,7 +12,8 @@ def estimate(
     frame_stride: int,
     pitch_max: float = 20000,
     thresholds: Iterable[float] = (0.05, 0.1, 0.15),
-    whitening: bool = True
+    whitening: bool = True,
+    frame_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Estimates the pitch (fundamental frequency) of a signal.
 
@@ -24,6 +25,7 @@ def estimate(
     :param pitch_max: expected upper bound of the pitch
     :param thresholds: A list of harmonic threshold values (see paper)
     :param whitening: Whether to apply whitening on the estimated period per utterance.
+    :param frame_mask: Boolean mask of valid frames, excluding right padding from whitening.
     :return: PyTorch tensor of shape [..., number_of_frames, number_of_thresholds * 3] as for each utterance, for each
       frame in the utterance, and for each threshold, we compute 3 things:
       1. The estimated pitch or 0 for aperiodic frames (and if whitening is true, it is normalized).
@@ -51,9 +53,16 @@ def estimate(
             torch.tensor(0, device=tau.device).type(signal.dtype),
         )
         if whitening:
-            # Normalize each row by subtracting mean and dividing by std
-            mean = f0_estimation.mean(dim=-1, keepdim=True)
-            std = f0_estimation.std(dim=-1, keepdim=True)
+            if frame_mask is None:
+                mean = f0_estimation.mean(dim=-1, keepdim=True)
+                std = f0_estimation.std(dim=-1, keepdim=True)
+            else:
+                counts = frame_mask.sum(dim=-1, keepdim=True)
+                mean = (f0_estimation * frame_mask).sum(
+                    dim=-1, keepdim=True) / counts.clamp_min(1)
+                variance = ((f0_estimation - mean).square() * frame_mask).sum(
+                    dim=-1, keepdim=True) / (counts - 1).clamp_min(1)
+                std = variance.sqrt()
             std_safe = torch.where(
                 std > 0, std, torch.tensor(1e-8).to(std.device))
             f0_estimation = (f0_estimation - mean) / std_safe
@@ -73,6 +82,8 @@ def estimate(
         outputs.append(cmdf_at_tau)
 
     output = torch.stack(outputs, dim=-1)
+    if frame_mask is not None:
+        output = output.masked_fill(~frame_mask.unsqueeze(-1), 0)
     return output
 
 
@@ -133,10 +144,18 @@ class F0Estimator(nn.Module):
         self.yin_thresholds = yin_thresholds
         self.whitening = whitening
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, *, mask: torch.Tensor | None = None) -> torch.Tensor:
+        frame_mask = None
+        if mask is not None:
+            mask = mask.reshape(x.shape)
+            x = x.masked_fill(~mask, 0)
+            frame_mask = mask.unfold(
+                dimension=-1, size=self.samples_per_frame, step=self.samples_per_frame
+            ).all(dim=-1)
         x = F.pad(x, (self.samples_per_frame,
                   self.samples_per_frame), "constant", 0)
         f0 = estimate(x, self.sample_rate, frame_length=self.samples_per_frame * 3, frame_stride=self.samples_per_frame,
                       thresholds=self.yin_thresholds, whitening=self.whitening,
+                      frame_mask=frame_mask,
                       )
         return f0

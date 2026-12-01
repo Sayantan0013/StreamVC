@@ -77,11 +77,13 @@ class PreprocessedDataset(Dataset):
         assert torch.all(frame_mask == labels_mask)
         return audio_batch, labels_batch, audio_mask
 
-    def get_dataloader(self, batch_size, num_workers=4, limit_samples=None):
+    def get_dataloader(self, batch_size, num_workers=4, limit_samples=None,
+                       shuffle: bool = False):
         return DataLoader(
             self,
             batch_size=batch_size,
             num_workers=num_workers,
+            shuffle=shuffle,
             collate_fn=lambda samples: self.collate_fn(
                 samples, limit_samples=limit_samples
             ),

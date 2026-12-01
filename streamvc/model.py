@@ -13,26 +13,42 @@ class StreamVC(nn.Module):
         super().__init__()
         self.content_encoder = Encoder(scale=64, embedding_dim=64,
                                        gradient_checkpointing=gradient_checkpointing)
+        self.content_norm = nn.LayerNorm(64)
         self.speech_encoder = Encoder(scale=32, embedding_dim=64,
                                       gradient_checkpointing=gradient_checkpointing)
         self.speech_pooling = LearnablePooling(embedding_dim=64)
         self.decoder = Decoder(scale=40, embedding_dim=74, conditioning_dim=64,
                                gradient_checkpointing=gradient_checkpointing)
         self.f0_estimator = F0Estimator(sample_rate=sample_rate, frame_length_ms=20,
-                                        yin_thresholds=(0.05, 0.1, 1.5), whitening=True)
+                                        yin_thresholds=(0.05, 0.1, 0.15), whitening=True)
         self.energy_estimator = EnergyEstimator(
             sample_rate=sample_rate, frame_length_ms=20)
 
     @auto_batching(('* t', '* t'), '* t')
-    def forward(self, source_speech: torch.Tensor, target_speech: torch.Tensor) -> torch.Tensor:
+    def forward(self, source_speech: torch.Tensor, target_speech: torch.Tensor, *,
+                source_mask: torch.Tensor | None = None,
+                target_mask: torch.Tensor | None = None) -> torch.Tensor:
+        """Convert audio; optional boolean masks mark valid waveform samples."""
+        if source_mask is not None:
+            source_mask = source_mask.reshape(source_speech.shape)
+            source_speech = source_speech.masked_fill(~source_mask, 0)
+        target_frame_mask = None
+        if target_mask is not None:
+            target_mask = target_mask.reshape(target_speech.shape)
+            target_speech = target_speech.masked_fill(~target_mask, 0)
+            samples_per_frame = self.energy_estimator.samples_per_frame
+            target_frame_mask = target_mask.unfold(
+                dimension=-1, size=samples_per_frame, step=samples_per_frame
+            ).all(dim=-1)
         with torch.no_grad():
-            content_latent = self.content_encoder(source_speech)
-            f0 = self.f0_estimator(source_speech)
+            content_latent = self.content_norm(self.content_encoder(source_speech))
+            f0 = self.f0_estimator(source_speech, mask=source_mask)
             energy = self.energy_estimator(source_speech).unsqueeze(dim=-1)
             source_linguistic_features = torch.cat(
                 [content_latent, f0, energy], dim=-1)
 
-        target_latent = self.speech_pooling(self.speech_encoder(target_speech))
+        target_latent = self.speech_pooling(
+            self.speech_encoder(target_speech), mask=target_frame_mask)
         return self.decoder(source_linguistic_features, target_latent)
 
 ######### Streaming Inference Mode - Not Implemented #########
@@ -73,7 +89,8 @@ class _StreamingStreamVC():
 
     @torch.no_grad()
     def forward(self, source_speech_chunck: torch.Tensor):
-        content_latent = self.model.content_encoder(source_speech_chunck)
+        content_latent = self.model.content_norm(
+            self.model.content_encoder(source_speech_chunck))
         f0 = self.model.f0_estimator(source_speech_chunck)
         energy = self.model.energy_estimator(
             source_speech_chunck).unsqueeze(dim=-1)
